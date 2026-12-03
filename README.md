@@ -16,10 +16,21 @@ release is being built in small phases; see
 - Python 3.12 preferred; Phase 1 is also tested with the installed Python if
   its dependencies support it
 - Goose migration CLI (run via `go run`, so no global install is needed)
+- Ollama app and the configured local models for AI readiness and inference
 
-Ollama is optional for starting the services. The AI readiness endpoint reports
-its status and configured model availability; model generation and embeddings
-remain unverified until Ollama and the models are available.
+Ollama is optional for starting the services. Install the official
+[macOS app](https://ollama.com/download/mac), launch it, and download the
+configured models:
+
+```sh
+open -a Ollama
+OLLAMA=/Applications/Ollama.app/Contents/Resources/ollama
+"$OLLAMA" pull qwen3:8b
+"$OLLAMA" pull nomic-embed-text
+```
+
+The app's Ollama CLI can be used as `ollama` instead if it is on your `PATH`.
+No model downloads happen automatically.
 
 ### Start
 
@@ -75,8 +86,19 @@ curl -i http://127.0.0.1:8000/readyz
 
 `/healthz` reports whether a service is running. `/readyz` also checks its
 required dependencies; Python readiness requires the configured Ollama chat
-and embedding models. A non-ready response is expected until those are
-available.
+and embedding models. AI readiness reports the installed model tags; it does
+not itself run inference.
+
+Local model smoke tests:
+
+```sh
+curl http://127.0.0.1:11434/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3:8b","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
+curl http://127.0.0.1:11434/api/embed \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nomic-embed-text","input":"Synthetic embedding check."}'
+```
 
 ### Stop
 
@@ -96,6 +118,30 @@ workflows. The browser never connects directly to PostgreSQL. Personal data,
 generated documents, and browser state must remain local by default. Application
 submission requires explicit user approval; automated application submission
 is not part of Phase 1.
+
+## Phase 2: discover jobs
+
+The dashboard supports user-triggered refreshes from public Greenhouse, Lever,
+and Ashby job boards, and can save job details that the user provides for a
+link from another site. Refreshing a configured board sends a request to that
+provider's public API. Saving a manual link does not fetch or scrape the linked
+page.
+
+LinkedIn, Indeed, StepStone, and XING scraping/automation are not implemented.
+Use user-provided links or alerts for those services. The Bundesagentur für
+Arbeit API is deferred until its official access and reuse terms are verified.
+
+Start the services as described above, then:
+
+1. In the dashboard, select **Add company**.
+2. Select **Connect public board** and provide its board identifier (not the
+   full board URL).
+3. Select **Refresh** on that source to fetch current listings.
+4. For unsupported sources, select **Save job link** and enter the job details
+   yourself.
+
+See [`docs/api.md`](docs/api.md) for the current API endpoints and payloads.
+No live provider refresh is run automatically.
 
 See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for the
 full product specification and phase acceptance criteria.

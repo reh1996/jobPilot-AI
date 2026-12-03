@@ -18,7 +18,7 @@ func (db fakeDatabase) PingContext(context.Context) error {
 
 func TestHealthDoesNotDependOnDatabase(t *testing.T) {
 	response := httptest.NewRecorder()
-	NewHandler(fakeDatabase{err: errors.New("database down")}).ServeHTTP(
+	NewHandler(fakeDatabase{err: errors.New("database down")}, nil).ServeHTTP(
 		response,
 		httptest.NewRequest(http.MethodGet, "/healthz", nil),
 	)
@@ -39,7 +39,7 @@ func TestReadinessRequiresDatabase(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
-			NewHandler(fakeDatabase{err: test.err}).ServeHTTP(
+			NewHandler(fakeDatabase{err: test.err}, nil).ServeHTTP(
 				response,
 				httptest.NewRequest(http.MethodGet, "/readyz", nil),
 			)

@@ -1,7 +1,8 @@
 # Architecture
 
-Phase 1 establishes the local service boundaries; it does not yet implement job
-discovery or applicant workflows.
+Phase 1 establishes the local service boundaries. Phase 2 adds an initial,
+user-triggered job discovery slice; matching and applicant workflows remain
+future work.
 
 ```text
 React dashboard (5173)
@@ -20,6 +21,15 @@ React dashboard (5173)
 - Each service exposes `/healthz` for process health and `/readyz` for required
   dependencies. Python readiness requires Ollama and both configured model
   tags; it does not download models.
+- The React dashboard calls versioned Go discovery routes for company/source
+  setup, normalized job listings, and user-provided job links.
+- Go fetches public Greenhouse, Lever, and Ashby board APIs only after an
+  explicit refresh request. It persists normalized records in PostgreSQL.
+  Manual job links are stored as supplied and are never fetched.
+- Refreshes are synchronous and bounded for this MVP. There is no scheduler,
+  scraping of job-board pages, or automated access to LinkedIn, Indeed,
+  StepStone, or XING.
 
 Schema changes use Goose SQL migrations under `database/migrations/`. The
-initial migration enables pgvector.
+initial migration enables pgvector; the discovery migration adds companies,
+job sources, and jobs.

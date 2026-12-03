@@ -29,3 +29,20 @@ startup path so API startup does not silently alter the schema.
 Python 3.12 remains the preferred project runtime, but this foundation was
 installed and tested in an isolated virtual environment on the available
 Python 3.14.5. No system Python or Homebrew changes were made.
+
+## 2026-12-03: Verify local inference before defining vector columns
+
+The official Ollama macOS app is installed locally. Smoke tests confirmed
+`qwen3:8b` generation and `nomic-embed-text` embeddings. The observed embedding
+length is 768; future pgvector column dimensions must use this measured value.
+
+## 2026-12-03: Prefer public ATS feeds and user-provided links
+
+The first discovery providers are the public Greenhouse, Lever, and Ashby job
+board APIs. Refreshes are user-triggered; provider pages are not scraped.
+Links from LinkedIn, Indeed, StepStone, XING, or other unsupported sites can be
+saved with details supplied by the user, without fetching those pages.
+
+The Bundesagentur für Arbeit API remains deferred until its official API
+documentation, access conditions, and reuse terms are verified. No paid
+scraping/proxy service is part of the design.

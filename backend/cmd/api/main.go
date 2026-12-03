@@ -14,7 +14,9 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"jobpilot-ai/backend/internal/config"
+	"jobpilot-ai/backend/internal/discovery"
 	"jobpilot-ai/backend/internal/httpapi"
+	"jobpilot-ai/backend/internal/repositories"
 )
 
 func main() {
@@ -35,12 +37,14 @@ func main() {
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(30 * time.Minute)
 
+	discoveryRepository := repositories.NewDiscoveryRepository(db)
+	discoveryService := discovery.NewService(discoveryRepository, discovery.NewHTTPFetcher())
 	server := &http.Server{
 		Addr:              cfg.Address,
-		Handler:           httpapi.NewHandler(db),
+		Handler:           httpapi.NewHandler(db, discoveryService),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      100 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
