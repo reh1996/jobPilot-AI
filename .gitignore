@@ -1,0 +1,16 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage/
+node_modules/
+dist/
+build/
+*.log
+*.local
+browser-state/
+private-data/
+generated-documents/
+.DS_Store
