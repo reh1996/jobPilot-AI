@@ -37,6 +37,22 @@ func TestFetchGreenhouseNormalizesListing(t *testing.T) {
 	}
 }
 
+func TestFetchGreenhouseDecodesEscapedHTML(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"jobs":[{"id":42,"title":"Backend Engineer","content":"&lt;p&gt;Build &amp;amp; ship &amp;lt;Go&amp;gt;&lt;/p&gt;","absolute_url":"https://boards.greenhouse.io/acme/jobs/42"}]}`))
+	}))
+	defer server.Close()
+
+	fetcher := NewHTTPFetcherWithEndpoints(server.Client(), Endpoints{Greenhouse: server.URL})
+	listings, err := fetcher.Fetch(context.Background(), SourceGreenhouse, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listings) != 1 || listings[0].Description != "Build & ship <Go>" {
+		t.Fatalf("unexpected decoded listings: %+v", listings)
+	}
+}
+
 func TestFetchLeverFollowsPagesAndNormalizesSalary(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -144,5 +160,18 @@ func TestFetcherRejectsUnsupportedSourceAndCrossHostRedirect(t *testing.T) {
 	}
 	if !strings.HasPrefix(targetURL.Host, "127.0.0.1:") {
 		t.Fatalf("unexpected test host: %s", targetURL.Host)
+	}
+}
+
+func TestFetcherRejectsMissingArraysInsteadOfReportingAnEmptyBoard(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`null`))
+	}))
+	defer server.Close()
+	fetcher := NewHTTPFetcherWithEndpoints(server.Client(), Endpoints{Greenhouse: server.URL, Lever: server.URL, Ashby: server.URL})
+	for _, sourceType := range []string{SourceGreenhouse, SourceLever, SourceAshby} {
+		if _, err := fetcher.Fetch(context.Background(), sourceType, "example"); err == nil {
+			t.Errorf("%s accepted a missing array", sourceType)
+		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"jobpilot-ai/backend/internal/discovery"
 	"jobpilot-ai/backend/internal/httpapi"
 	"jobpilot-ai/backend/internal/repositories"
+	"jobpilot-ai/backend/internal/scheduler"
 )
 
 func main() {
@@ -38,7 +39,8 @@ func main() {
 	db.SetConnMaxLifetime(30 * time.Minute)
 
 	discoveryRepository := repositories.NewDiscoveryRepository(db)
-	discoveryService := discovery.NewService(discoveryRepository, discovery.NewHTTPFetcher())
+	discoveryService := discovery.NewService(discoveryRepository, discovery.NewHTTPFetcher(),
+		discovery.NewJoobleFetcher(cfg.JoobleAPIKey, discoveryRepository))
 	server := &http.Server{
 		Addr:              cfg.Address,
 		Handler:           httpapi.NewHandler(db, discoveryService),
@@ -51,6 +53,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	schedulerDone := make(chan struct{})
+	go func() {
+		defer close(schedulerDone)
+		scheduler.RunDiscovery(ctx, discoveryService)
+	}()
 	serverErr := make(chan error, 1)
 	go func() {
 		slog.Info("API listening", "address", cfg.Address)
@@ -70,5 +77,7 @@ func main() {
 			slog.Error("shut down API", "error", err)
 			os.Exit(1)
 		}
+		stop()
+		<-schedulerDone
 	}
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,9 +28,12 @@ type discoveryAPI interface {
 	UpdateCompany(context.Context, string, discovery.CompanyInput) (discovery.Company, error)
 	DeleteCompany(context.Context, string) error
 	CreateSource(context.Context, string, discovery.SourceInput) (discovery.Source, error)
+	CreateJoobleSource(context.Context, discovery.JoobleSearchInput) (discovery.Source, error)
 	ListSources(context.Context) ([]discovery.Source, error)
-	ListJobs(context.Context, int, int, string) (discovery.JobPage, error)
+	UpdateSourceSettings(context.Context, string, discovery.SourceSettingsInput) (discovery.Source, error)
+	ListJobs(context.Context, int, int, discovery.JobFilters) (discovery.JobPage, error)
 	GetJob(context.Context, string) (discovery.Job, error)
+	ListSourceRuns(context.Context, string, int) ([]discovery.SourceRun, error)
 	ImportJobLink(context.Context, discovery.JobLinkInput) (discovery.Job, error)
 	RefreshSource(context.Context, string) (discovery.RefreshResult, error)
 }
@@ -50,10 +55,14 @@ func NewHandler(db databasePinger, discoveryService discoveryAPI) http.Handler {
 			router.Delete("/companies/{companyID}", h.deleteCompany)
 			router.Post("/companies/{companyID}/sources", h.createSource)
 			router.Get("/sources", h.listSources)
+			router.Post("/sources/jooble", h.createJoobleSource)
+			router.Patch("/sources/{sourceID}", h.updateSourceSettings)
 			router.Post("/sources/{sourceID}/refresh", h.refreshSource)
+			router.Get("/sources/{sourceID}/runs", h.listSourceRuns)
 			router.Get("/jobs", h.listJobs)
 			router.Get("/jobs/{jobID}", h.getJob)
 			router.Post("/jobs/import-link", h.importJobLink)
+			router.Post("/alerts/preview", h.previewAlert)
 		})
 	}
 	return router
@@ -173,6 +182,19 @@ func (h handler) listSources(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": sources})
 }
 
+func (h handler) createJoobleSource(w http.ResponseWriter, r *http.Request) {
+	var input discovery.JoobleSearchInput
+	if !decodeBody(w, r, &input) {
+		return
+	}
+	source, err := h.discovery.CreateJoobleSource(r.Context(), input)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, source)
+}
+
 func (h handler) refreshSource(w http.ResponseWriter, r *http.Request) {
 	sourceID := chi.URLParam(r, "sourceID")
 	if !isUUID(sourceID) {
@@ -183,10 +205,73 @@ func (h handler) refreshSource(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	result, err := h.discovery.RefreshSource(ctx, sourceID)
 	if err != nil {
+		if result.Partial {
+			status := http.StatusBadGateway
+			if errors.Is(err, discovery.ErrJoobleQuota) {
+				status = http.StatusTooManyRequests
+			}
+			pageWord := "pages"
+			if result.PagesFetched == 1 {
+				pageWord = "page"
+			}
+			writeJSON(w, status, struct {
+				apiError
+				PartialResult discovery.RefreshResult `json:"partial_result"`
+			}{
+				apiError: apiError{
+					Code: "source_partial",
+					Message: fmt.Sprintf("Saved %d unique listings from %d %s, but refresh is incomplete: %s",
+						result.JobsFetched, result.PagesFetched, pageWord, err),
+				},
+				PartialResult: result,
+			})
+			return
+		}
 		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (h handler) listSourceRuns(w http.ResponseWriter, r *http.Request) {
+	sourceID := chi.URLParam(r, "sourceID")
+	if !isUUID(sourceID) {
+		writeJSON(w, http.StatusBadRequest, apiError{Code: "invalid_id", Message: "sourceID must be a UUID."})
+		return
+	}
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apiError{Code: "invalid_query", Message: "limit must be an integer"})
+			return
+		}
+		limit = parsed
+	}
+	runs, err := h.discovery.ListSourceRuns(r.Context(), sourceID, limit)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": runs})
+}
+
+func (h handler) updateSourceSettings(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "sourceID")
+	if !isUUID(id) {
+		writeJSON(w, http.StatusBadRequest, apiError{Code: "invalid_id", Message: "sourceID must be a UUID."})
+		return
+	}
+	var input discovery.SourceSettingsInput
+	if !decodeBody(w, r, &input) {
+		return
+	}
+	source, err := h.discovery.UpdateSourceSettings(r.Context(), id, input)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, source)
 }
 
 func (h handler) listJobs(w http.ResponseWriter, r *http.Request) {
@@ -207,7 +292,12 @@ func (h handler) listJobs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, err := h.discovery.ListJobs(r.Context(), limit, offset, r.URL.Query().Get("q"))
+	query := r.URL.Query()
+	page, err := h.discovery.ListJobs(r.Context(), limit, offset, discovery.JobFilters{
+		Search: query.Get("q"), Title: query.Get("title"), Location: query.Get("location"),
+		SourceType: query.Get("source_type"), WorkplaceType: query.Get("workplace_type"),
+		DescriptionKind: query.Get("description_kind"),
+	})
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -236,10 +326,39 @@ func (h handler) importJobLink(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := h.discovery.ImportJobLink(r.Context(), input)
 	if err != nil {
+		if input.ImportMethod == "email_alert" && errors.Is(err, discovery.ErrConflict) {
+			writeJSON(w, http.StatusConflict, apiError{Code: "duplicate_job", Message: "This job URL is already saved; existing details were left unchanged."})
+			return
+		}
 		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, job)
+}
+
+func (h handler) previewAlert(w http.ResponseWriter, r *http.Request) {
+	format, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || (format != "text/plain" && format != "message/rfc822") {
+		writeJSON(w, http.StatusUnsupportedMediaType, apiError{Code: "unsupported_alert_type", Message: "Send UTF-8 text/plain or an .eml message as message/rfc822."})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, discovery.MaxAlertBytes)
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		var sizeError *http.MaxBytesError
+		if errors.As(err, &sizeError) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, apiError{Code: "alert_too_large", Message: "Alert input must not exceed 1 MiB."})
+		} else {
+			writeJSON(w, http.StatusBadRequest, apiError{Code: "unreadable_alert", Message: "The alert body could not be read."})
+		}
+		return
+	}
+	preview, err := discovery.PreviewAlert(data, format)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
 }
 
 type apiError struct {
@@ -249,6 +368,10 @@ type apiError struct {
 
 func (h handler) writeError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, discovery.ErrJoobleNotConfigured):
+		writeJSON(w, http.StatusServiceUnavailable, apiError{Code: "provider_not_configured", Message: "Configure the German Jooble API key locally before refreshing."})
+	case errors.Is(err, discovery.ErrJoobleQuota):
+		writeJSON(w, http.StatusTooManyRequests, apiError{Code: "provider_quota", Message: "Jooble requests are blocked until midnight UTC. Existing listings are unchanged."})
 	case errors.Is(err, discovery.ErrInvalidInput):
 		writeJSON(w, http.StatusBadRequest, apiError{Code: "invalid_input", Message: err.Error()})
 	case errors.Is(err, discovery.ErrNotFound):

@@ -97,6 +97,9 @@ func (f *HTTPFetcher) fetchGreenhouse(ctx context.Context, boardID string) ([]Li
 	if err := f.getJSON(ctx, endpoint, &response); err != nil {
 		return nil, fmt.Errorf("fetch Greenhouse board: %w", err)
 	}
+	if response.Jobs == nil {
+		return nil, fmt.Errorf("Greenhouse response is missing its jobs array")
+	}
 	if len(response.Jobs) > maxSourceJobs {
 		return nil, fmt.Errorf("Greenhouse board exceeded the %d-job safety limit", maxSourceJobs)
 	}
@@ -157,6 +160,9 @@ func (f *HTTPFetcher) fetchLever(ctx context.Context, boardID string) ([]Listing
 		var page []leverPosting
 		if err := f.getJSON(ctx, base+"?"+query.Encode(), &page); err != nil {
 			return nil, fmt.Errorf("fetch Lever postings: %w", err)
+		}
+		if page == nil {
+			return nil, fmt.Errorf("Lever response is missing its postings array")
 		}
 		if skip == maxSourceJobs {
 			if len(page) > 0 {
@@ -228,6 +234,9 @@ func (f *HTTPFetcher) fetchAshby(ctx context.Context, boardID string) ([]Listing
 	var response ashbyResponse
 	if err := f.getJSON(ctx, endpoint, &response); err != nil {
 		return nil, fmt.Errorf("fetch Ashby job board: %w", err)
+	}
+	if response.Jobs == nil {
+		return nil, fmt.Errorf("Ashby response is missing its jobs array")
 	}
 	if len(response.Jobs) > maxSourceJobs {
 		return nil, fmt.Errorf("Ashby board exceeded the %d-job safety limit", maxSourceJobs)
@@ -305,6 +314,9 @@ func (f *HTTPFetcher) getJSON(ctx context.Context, endpoint string, target any) 
 }
 
 func plainText(value string) string {
+	if !htmlTag.MatchString(value) {
+		value = html.UnescapeString(value)
+	}
 	return strings.Join(strings.Fields(html.UnescapeString(htmlTag.ReplaceAllString(value, " "))), " ")
 }
 

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Store interface {
@@ -16,25 +17,49 @@ type Store interface {
 	UpdateCompany(context.Context, string, CompanyInput) (Company, error)
 	DeleteCompany(context.Context, string) error
 	CreateSource(context.Context, string, SourceInput) (Source, error)
+	CreateJoobleSource(context.Context, JoobleSearchInput) (Source, error)
 	ListSources(context.Context) ([]Source, error)
 	GetSource(context.Context, string) (Source, error)
-	ListJobs(context.Context, int, int, string) (JobPage, error)
+	UpdateSourceSettings(context.Context, string, SourceSettingsInput) (Source, error)
+	ListDueSourceIDs(context.Context) ([]string, error)
+	BeginRefresh(context.Context, string, bool) (string, error)
+	ListJobs(context.Context, int, int, JobFilters) (JobPage, error)
 	GetJob(context.Context, string) (Job, error)
+	ListSourceRuns(context.Context, string, int) ([]SourceRun, error)
 	ImportJobLink(context.Context, JobLinkInput) (Job, error)
-	RecordRefreshFailure(context.Context, string, error) error
-	CompleteRefresh(context.Context, Source, []Listing, time.Time) error
+	RecordRefreshFailure(context.Context, string, string, error) error
+	CompleteRefresh(context.Context, Source, string, []Listing, time.Time, error) error
 }
 
 type Service struct {
 	store   Store
 	fetcher Fetcher
+	jooble  *JoobleFetcher
 	now     func() time.Time
 }
 
 var boardIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$`)
 
-func NewService(store Store, fetcher Fetcher) *Service {
-	return &Service{store: store, fetcher: fetcher, now: func() time.Time { return time.Now().UTC() }}
+func NewService(store Store, fetcher Fetcher, jooble *JoobleFetcher) *Service {
+	return &Service{store: store, fetcher: fetcher, jooble: jooble, now: func() time.Time { return time.Now().UTC() }}
+}
+
+func (s *Service) CreateJoobleSource(ctx context.Context, input JoobleSearchInput) (Source, error) {
+	input.Keywords = strings.TrimSpace(input.Keywords)
+	input.Location = strings.TrimSpace(input.Location)
+	if input.Keywords == "" || len(input.Keywords) > 160 || input.Location == "" || len(input.Location) > 160 ||
+		strings.ContainsAny(input.Keywords+input.Location, "\x00\r\n") {
+		return Source{}, fmt.Errorf("%w: Jooble keywords and location must each contain 1–160 characters", ErrInvalidInput)
+	}
+	maxPages := 1
+	if input.MaxPages != nil {
+		maxPages = *input.MaxPages
+	}
+	if maxPages < 1 || maxPages > 5 {
+		return Source{}, fmt.Errorf("%w: Jooble page limit must be between 1 and 5", ErrInvalidInput)
+	}
+	input.MaxPages = &maxPages
+	return s.store.CreateJoobleSource(ctx, input)
 }
 
 func (s *Service) ListCompanies(ctx context.Context) ([]Company, error) {
@@ -85,22 +110,95 @@ func (s *Service) ListSources(ctx context.Context) ([]Source, error) {
 	return s.store.ListSources(ctx)
 }
 
-func (s *Service) ListJobs(ctx context.Context, limit, offset int, search string) (JobPage, error) {
+func (s *Service) UpdateSourceSettings(ctx context.Context, id string, input SourceSettingsInput) (Source, error) {
+	if input.Enabled == nil && input.RefreshIntervalHours == nil && input.MaxPages == nil {
+		return Source{}, fmt.Errorf("%w: provide enabled, refresh_interval_hours, or max_pages", ErrInvalidInput)
+	}
+	if input.RefreshIntervalHours != nil && (*input.RefreshIntervalHours < 0 || *input.RefreshIntervalHours > 168) {
+		return Source{}, fmt.Errorf("%w: refresh interval must be 0 (manual only) or 1–168 hours", ErrInvalidInput)
+	}
+	source, err := s.store.GetSource(ctx, id)
+	if err != nil {
+		return Source{}, err
+	}
+	if source.SourceType == SourceManualLink {
+		return Source{}, fmt.Errorf("%w: manual links cannot be scheduled or paused", ErrInvalidInput)
+	}
+	if input.MaxPages != nil && (source.SourceType != SourceJooble || *input.MaxPages < 1 || *input.MaxPages > 5) {
+		return Source{}, fmt.Errorf("%w: max_pages is only supported for Jooble and must be between 1 and 5", ErrInvalidInput)
+	}
+	return s.store.UpdateSourceSettings(ctx, id, input)
+}
+
+func (s *Service) ListDueSourceIDs(ctx context.Context) ([]string, error) {
+	return s.store.ListDueSourceIDs(ctx)
+}
+
+func (s *Service) RefreshScheduledSource(ctx context.Context, id string) (RefreshResult, error) {
+	return s.refreshSource(ctx, id, true)
+}
+
+func (s *Service) ListJobs(ctx context.Context, limit, offset int, filters JobFilters) (JobPage, error) {
 	if limit < 1 || limit > 100 || offset < 0 || offset > 10000 {
 		return JobPage{}, fmt.Errorf("%w: pagination is outside the supported range", ErrInvalidInput)
 	}
-	search = strings.TrimSpace(search)
-	if len(search) > 200 {
-		return JobPage{}, fmt.Errorf("%w: search query exceeds 200 characters", ErrInvalidInput)
+	for _, field := range []struct {
+		name  string
+		value *string
+	}{
+		{"q", &filters.Search}, {"title", &filters.Title}, {"location", &filters.Location},
+		{"source_type", &filters.SourceType}, {"workplace_type", &filters.WorkplaceType},
+		{"description_kind", &filters.DescriptionKind},
+	} {
+		*field.value = strings.TrimSpace(*field.value)
+		if len(*field.value) > 200 || !utf8.ValidString(*field.value) || strings.ContainsRune(*field.value, '\x00') {
+			return JobPage{}, fmt.Errorf("%w: %s must be valid UTF-8, at most 200 bytes, without NUL characters", ErrInvalidInput, field.name)
+		}
 	}
-	return s.store.ListJobs(ctx, limit, offset, search)
+	switch filters.SourceType {
+	case "", SourceGreenhouse, SourceLever, SourceAshby, SourceManualLink, SourceJooble:
+	default:
+		return JobPage{}, fmt.Errorf("%w: unsupported source_type filter", ErrInvalidInput)
+	}
+	switch filters.WorkplaceType {
+	case "", "remote", "hybrid", "onsite", "unknown":
+	default:
+		return JobPage{}, fmt.Errorf("%w: unsupported workplace_type filter", ErrInvalidInput)
+	}
+	switch filters.DescriptionKind {
+	case "", "full", "snippet", "user_provided":
+	default:
+		return JobPage{}, fmt.Errorf("%w: unsupported description_kind filter", ErrInvalidInput)
+	}
+	return s.store.ListJobs(ctx, limit, offset, filters)
 }
 
 func (s *Service) GetJob(ctx context.Context, id string) (Job, error) {
 	return s.store.GetJob(ctx, id)
 }
 
+func (s *Service) ListSourceRuns(ctx context.Context, sourceID string, limit int) ([]SourceRun, error) {
+	if limit < 1 || limit > 50 {
+		return nil, fmt.Errorf("%w: run history limit must be between 1 and 50", ErrInvalidInput)
+	}
+	// Distinguish an unknown source (404) from a source without recorded runs.
+	if _, err := s.store.GetSource(ctx, sourceID); err != nil {
+		return nil, err
+	}
+	return s.store.ListSourceRuns(ctx, sourceID, limit)
+}
+
 func (s *Service) ImportJobLink(ctx context.Context, input JobLinkInput) (Job, error) {
+	if input.ImportMethod == "" {
+		input.ImportMethod = "manual"
+	}
+	if input.ImportMethod != "manual" && input.ImportMethod != "email_alert" {
+		return Job{}, fmt.Errorf("%w: import_method must be manual or email_alert", ErrInvalidInput)
+	}
+	if strings.ContainsRune(input.Title+input.CompanyName+input.Description+input.CanonicalURL+input.ApplicationURL, '\x00') ||
+		(input.Location != nil && strings.ContainsRune(*input.Location, '\x00')) {
+		return Job{}, fmt.Errorf("%w: job details must not contain NUL bytes", ErrInvalidInput)
+	}
 	input.Title = strings.TrimSpace(input.Title)
 	input.CompanyName = strings.TrimSpace(input.CompanyName)
 	input.Description = strings.TrimSpace(input.Description)
@@ -134,10 +232,19 @@ func (s *Service) ImportJobLink(ctx context.Context, input JobLinkInput) (Job, e
 			input.Location = &value
 		}
 	}
+	if input.ImportMethod == "email_alert" && (len(input.CanonicalURL) > 2048 || len(input.ApplicationURL) > 2048) {
+		return Job{}, fmt.Errorf("%w: normalized reviewed alert URLs must not exceed 2048 bytes", ErrInvalidInput)
+	}
 	return s.store.ImportJobLink(ctx, input)
 }
 
 func (s *Service) RefreshSource(ctx context.Context, sourceID string) (RefreshResult, error) {
+	return s.refreshSource(ctx, sourceID, false)
+}
+
+func (s *Service) refreshSource(ctx context.Context, sourceID string, scheduled bool) (RefreshResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	source, err := s.store.GetSource(ctx, sourceID)
 	if err != nil {
 		return RefreshResult{}, err
@@ -149,31 +256,57 @@ func (s *Service) RefreshSource(ctx context.Context, sourceID string) (RefreshRe
 		return RefreshResult{}, fmt.Errorf("%w: manual links are not fetched from external sites", ErrInvalidInput)
 	}
 
-	listings, err := s.fetcher.Fetch(ctx, source.SourceType, source.ExternalCompanyID)
+	leaseID, err := s.store.BeginRefresh(ctx, sourceID, scheduled)
 	if err != nil {
-		sourceErr := fmt.Errorf("%w: %v", ErrSourceUnavailable, err)
-		recordErr := s.store.RecordRefreshFailure(ctx, source.ID, sourceErr)
-		if recordErr != nil {
-			return RefreshResult{}, errors.Join(sourceErr, fmt.Errorf("record refresh failure: %w", recordErr))
+		return RefreshResult{}, err
+	}
+	recordFailure := func(refreshErr error) error {
+		// Persist failures even when the fetch deadline or request has been cancelled.
+		recordCtx, recordCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer recordCancel()
+		if err := s.store.RecordRefreshFailure(recordCtx, source.ID, leaseID, refreshErr); err != nil {
+			return errors.Join(refreshErr, fmt.Errorf("record refresh failure: %w", err))
 		}
-		return RefreshResult{}, sourceErr
+		return refreshErr
+	}
+	var listings []Listing
+	pagesFetched := 0
+	if source.SourceType == SourceJooble {
+		var fetched JoobleFetchResult
+		fetched, err = s.jooble.Fetch(ctx, source)
+		listings, pagesFetched = fetched.Listings, fetched.PagesFetched
+	} else {
+		listings, err = s.fetcher.Fetch(ctx, source.SourceType, source.ExternalCompanyID)
+	}
+	var fetchErr error
+	if err != nil {
+		sourceErr := fmt.Errorf("%w: %w", ErrSourceUnavailable, err)
+		if pagesFetched == 0 {
+			return RefreshResult{}, recordFailure(sourceErr)
+		}
+		fetchErr = sourceErr
 	}
 	for index := range listings {
 		if err := validateListing(&listings[index]); err != nil {
 			sourceErr := fmt.Errorf("%w: invalid source data: %v", ErrSourceUnavailable, err)
-			recordErr := s.store.RecordRefreshFailure(ctx, source.ID, sourceErr)
-			if recordErr != nil {
-				return RefreshResult{}, errors.Join(sourceErr, fmt.Errorf("record refresh failure: %w", recordErr))
-			}
-			return RefreshResult{}, sourceErr
+			return RefreshResult{}, recordFailure(sourceErr)
 		}
 	}
 
 	refreshedAt := s.now()
-	if err := s.store.CompleteRefresh(ctx, source, listings, refreshedAt); err != nil {
-		return RefreshResult{}, fmt.Errorf("save refreshed jobs: %w", err)
+	saveCtx := ctx
+	if fetchErr != nil {
+		var saveCancel context.CancelFunc
+		saveCtx, saveCancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer saveCancel()
 	}
-	return RefreshResult{SourceID: source.ID, JobsFetched: len(listings), RefreshedAt: refreshedAt}, nil
+	if err := s.store.CompleteRefresh(saveCtx, source, leaseID, listings, refreshedAt, fetchErr); err != nil {
+		return RefreshResult{}, recordFailure(fmt.Errorf("save refreshed jobs: %w", err))
+	}
+	return RefreshResult{
+		SourceID: source.ID, JobsFetched: len(listings), RefreshedAt: refreshedAt,
+		PagesFetched: pagesFetched, Partial: fetchErr != nil,
+	}, fetchErr
 }
 
 func ValidateWebsiteURL(value *string) error {

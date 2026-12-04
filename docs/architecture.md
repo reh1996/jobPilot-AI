@@ -1,7 +1,7 @@
 # Architecture
 
-Phase 1 establishes the local service boundaries. Phase 2 adds an initial,
-user-triggered job discovery slice; matching and applicant workflows remain
+Phase 1 establishes the local service boundaries. Phase 2 adds scheduled and
+user-triggered job discovery; matching and applicant workflows remain
 future work.
 
 ```text
@@ -23,13 +23,15 @@ React dashboard (5173)
   tags; it does not download models.
 - The React dashboard calls versioned Go discovery routes for company/source
   setup, normalized job listings, and user-provided job links.
-- Go fetches public Greenhouse, Lever, and Ashby board APIs only after an
-  explicit refresh request. It persists normalized records in PostgreSQL.
+- Go fetches public Greenhouse, Lever, and Ashby board APIs on a configurable
+  schedule or after an explicit refresh request. It persists normalized records in PostgreSQL.
   Manual job links are stored as supplied and are never fetched.
-- Refreshes are synchronous and bounded for this MVP. There is no scheduler,
-  scraping of job-board pages, or automated access to LinkedIn, Indeed,
+- Manual refreshes are synchronous and bounded for this MVP. A Go scheduler
+  polls PostgreSQL for due sources once per minute. Two-minute leases prevent
+  overlapping manual/scheduled work and permit recovery after process crashes.
+  There is no scraping of job-board pages or automated access to LinkedIn, Indeed,
   StepStone, or XING.
 
 Schema changes use Goose SQL migrations under `database/migrations/`. The
-initial migration enables pgvector; the discovery migration adds companies,
-job sources, and jobs.
+initial migration enables pgvector; discovery migrations add companies,
+job sources, jobs, and persisted refresh policies/leases.

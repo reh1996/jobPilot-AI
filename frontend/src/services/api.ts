@@ -12,9 +12,11 @@ export async function apiRequest<T>(
   path: string,
   init?: RequestInit,
 ): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   const response = await fetch(path, {
     ...init,
-    headers: { "Content-Type": "application/json" },
+    headers,
   });
   if (response.status === 204) {
     return undefined as T;
